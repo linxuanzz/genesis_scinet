@@ -82,7 +82,7 @@ def test_failed_cancel_is_retried_by_the_next_sweep(net, ctx):
 def test_orphan_from_a_failed_rollback_is_cancelled(net, ctx):
     """SENSE refuses q1/T1/2 and the rollback fails to cancel si-1 (q1/T2/1): si-1 is an orphan that keeps
     its booking until a sweep manages to cancel it."""
-    net.add_background(L2, t(12), t(13), 30)
+    net.add_background(L2, t(12), t(13), 30, registered=False)
     ctx.sense.fail_next("cancel")
     reserve(ctx, "q1/T2/1", "q1/T1/2", now=t(9, 1))
     assert ctx.orphans == {"si-1": "rsv-1/q1/T2/1"} and own_total(ctx) > 0
@@ -92,7 +92,7 @@ def test_orphan_from_a_failed_rollback_is_cancelled(net, ctx):
 
 
 def test_orphan_cancel_failing_again_waits(ctx, net):
-    net.add_background(L2, t(12), t(13), 30)
+    net.add_background(L2, t(12), t(13), 30, registered=False)
     ctx.sense.fail_next("cancel", times=2)
     reserve(ctx, "q1/T2/1", "q1/T1/2", now=t(9, 1))
     assert sweep_expired(ctx, t(9, 1)).orphans == []

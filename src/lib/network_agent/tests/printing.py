@@ -187,36 +187,7 @@ class RuntimeSession:
             else:
                 out = chunk
         print("  path: " + " → ".join(nodes))
-        if out.get("duplicate_event"):
-            print("  duplicate alert: skipped before the forecast and detection")
-        for d in out.get("deviations", []):
-            p = d.progress
-            branch = "flow: slow" if d.slow else "flow: overruns its reservation" if d.overrun else "link: damage ahead"
-            rate = f", recent rate {d.recent_gbps:g} Gbps" if d.recent_gbps is not None else ""
-            print(f"  deviation {d.commitment_id} ({branch}): cause {d.cause}, "
-                  f"links {[link.split(':')[0] for link in d.links]}, sent {p.bytes_sent / 1e12:g} TB{rate}")
-        for a in out.get("assessments", []):
-            kept = a.finish_if_kept[1].strftime("%H:%M:%S") if a.finish_if_kept else "never"
-            cap = f", capped at the {a.cap_gbps:g} Gbps still seen" if a.cap_gbps is not None else ""
-            print(f"  assessment {a.commitment_id}: {a.remaining_bytes / 1e12:g} TB left; through by the reservation's "
-                  f"end: {'yes' if a.finishes_in_reservation else 'no'}; at its rate past its end: {kept} (deadline "
-                  f"{a.deadline:%H:%M}){cap}")
-        for cid in out.get("retry_deferred", []):
-            print(f"  {cid}: repair conditions unchanged; waiting to retry")
-        for p in out.get("plans", []):
-            print(f"  plan {p.assessment.commitment_id} (priority {p.assessment.priority}): {' → '.join(p.steps)}")
-        print("network agent → scheduling agent:" + ("" if out.get("reports") else " nothing"))
-        for cause, rs in out.get("reports", {}).items():
-            for r in rs:
-                seg = r.commitment.rate_profile[0]
-                done = f"p95 {r.predicted_finish_p95:%H:%M:%S}" if r.predicted_finish_p95 else "p95 never"
-                how = f" by {r.action}" + (f" to {r.lent_to}" if r.lent_to else "") if r.action else ""
-                print(f"  DeviationReport {r.commitment_id} [{cause}] {r.outcome}{how}: {done}, latest_finish "
-                      f"{r.latest_finish:%H:%M}; now {seg.start:%H:%M:%S}–{seg.end:%H:%M:%S} @ {seg.gbps:g} Gbps "
-                      f"on {r.commitment.circuit_id} (vlan {r.commitment.binding.vlan})")
-        for result in out.get("repair_results", []):
-            for why in result.tried:
-                print(f"    {result.commitment.commitment_id} tried {why}")
+        print_runtime_outcome(out)
         return out
 
     def print_commitments(self):
@@ -238,32 +209,33 @@ class RuntimeSession:
 
 # ── runtime demo for presentations (step 7e): one line per stage of graph B ──
 
-def slot_ranges(ledger, slots):
-    """{(link, slot)} → {link: ['10:15–12:00', ...]} with adjacent slots merged."""
-    by_link = {}
-    for link, i in sorted(slots):
-        by_link.setdefault(link, []).append(i)
-    out = {}
-    for link, idx in by_link.items():
-        ranges, first, last = [], idx[0], idx[0]
-        for i in idx[1:]:
-            if i == last + 1:
-                last = i
-                continue
-            ranges.append((first, last))
-            first = last = i
-        ranges.append((first, last))
-        out[link] = [f"{ledger.slot_start(a):%H:%M}–{ledger.slot_start(b + 1):%H:%M}" for a, b in ranges]
-    return out
-
-
-def short_name(link):
-    """'L2:esnet-atl>esnet-chi' → 'L2'"""
-    return link.split(":")[0]
+def print_runtime_outcome(out):
+    if out.get("duplicate_event"):
+        print("    duplicate alert")
+    for deviation in out.get("deviations", []):
+        links = ", ".join(link.split(":")[0] for link in deviation.links)
+        rate = f", measured {deviation.measured_gbps:g} Gbps" if deviation.measured_gbps is not None else ""
+        print(f"    [detection] {deviation.commitment_id}: {deviation.cause} {links}{rate}")
+    for commitment_id in out.get("retry_deferred", []):
+        print(f"    [triage]    {commitment_id}: waiting to retry")
+    for plan in out.get("plans", []):
+        if plan.steps:
+            steps = " → ".join(plan.steps)
+            print(f"    [plan]      {plan.deviation.commitment_id}: {steps}")
+    for result in out.get("repair_results", []):
+        for reason in result.tried:
+            print(f"    [repair]    {result.commitment.commitment_id}: {reason}")
+    for reports in out.get("reports", {}).values():
+        for report in reports:
+            segment = report.commitment.rate_profile[0]
+            action = f" by {report.action}" if report.action else ""
+            print(f"    [report]    {report.commitment_id}: {report.outcome}{action}; "
+                  f"{segment.start:%H:%M}–{segment.end:%H:%M} @ {segment.gbps:g} Gbps on "
+                  f"{report.commitment.circuit_id}")
 
 
 class PipelineSession:
-    """Prints each run of graph B as the stages of the runtime: forecast → detection → assessment → repair → report."""
+    """Prints a scenario and the reactive graph's result at each event."""
 
     def __init__(self, title, story, net, ctx):
         self.net, self.ctx, self.graph = net, ctx, build_runtime_graph()
@@ -282,65 +254,12 @@ class PipelineSession:
     def happens(self, text):
         print(f"\n  ~ in the network: {text}")
 
-    def print_forecast(self, link, start, end, now, title=None):
-        """The ledger's view of one link: measured now, forecast ahead (typical / pessimistic)."""
-        ledger = self.ctx.ledger
-        print(f"    {title or 'ledger'} for {short_name(link)} at {now:%H:%M} "
-              "(capacity left by non-SciNet traffic, Gbps; typical p50 / pessimistic p95):")
-        rows = []
-        for i in ledger.slots_covering(start, end):
-            o = ledger.observed(link, i)
-            kind = "forecast" if o.source == "forecast" else "measured"
-            down_p50 = o.p50_gbps == 0 if o.p50_gbps is not None else not o.up
-            row = (kind, round(o.capacity("p50"), 1), round(o.capacity("p95"), 1), down_p50, not o.up)
-            a, b = ledger.slot_start(i), ledger.slot_start(i + 1)
-            if rows and rows[-1][2:] == row:
-                rows[-1] = (rows[-1][0], b, *row)
-            else:
-                rows.append((a, b, *row))
-        for a, b, kind, p50, p95, down_p50, down_p95 in rows:
-            state = ("DOWN" if down_p50 and down_p95 else
-                     f"{p50:>5g} / {p95:<5g}" + ("  (down in the bad case)" if down_p95 else ""))
-            print(f"      {a:%H:%M}–{b:%H:%M}  {kind:<8}  {state}")
-
     def run(self, event, now, label):
         print(f"\n  {now:%H:%M}  EVENT  {label}")
         out = self.graph.invoke({"event": event, "now": now}, context=self.ctx)
-        ledger = self.ctx.ledger
-        short = slot_ranges(ledger, out.get("short_slots", set()))
-        if short:
-            text = "; ".join(f"{short_name(link)} {', '.join(r)}" for link, r in short.items())
-            print(f"    [forecast]   our booked slots that became short: {text}")
-        else:
-            print("    [forecast]   no booked slot became short")
-        deviations = out.get("deviations", [])
-        if not deviations:
-            print(f"    [detection]  checked {', '.join(out.get('checked', [])) or 'nothing'}: no deviation")
-        for d in deviations:
-            branch = ("flow / slow (throughput below the reserved rate)" if d.slow else
-                      "flow / overrun (cannot carry the rest in time)" if d.overrun else "link (damage ahead)")
-            where = f" at {', '.join(short_name(l) for l in d.links)}" if d.links else ""
-            print(f"    [detection]  {d.commitment_id}: {branch} → cause {d.cause}{where}")
-        for a in out.get("assessments", []):
-            finish = (f"through by p50 {a.finish[0]:%H:%M} / p95 {a.finish[1]:%H:%M}" if a.finish
-                      else "not through before its reservation ends")
-            verdict = "fine, no repair" if a.finishes_in_reservation else "needs a repair"
-            print(f"    [assess]     {a.commitment_id}: {a.remaining_bytes / 1e12:g} TB left, {finish} → {verdict}")
-        for cid in out.get("retry_deferred", []):
-            print(f"    [triage]     {cid}: same conditions as the failed attempt; retry later, no new report")
-        for p in out.get("plans", []):
-            print(f"    [plan]       {p.assessment.commitment_id}: try {' → '.join(p.steps)}")
-        for result in out.get("repair_results", []):
-            for why in result.tried:
-                print(f"    [repair]     {result.commitment.commitment_id}: {why}")
-        for rs in out.get("reports", {}).values():
-            for r in rs:
-                seg = r.commitment.rate_profile[0]
-                how = f"repaired by {r.action}" + (f" (lends to {r.lent_to})" if r.lent_to else "") if r.action else "UNRESOLVED"
-                p95 = f"p95 {r.predicted_finish_p95:%H:%M}" if r.predicted_finish_p95 else "p95 never"
-                print(f"    [report]     → scheduling agent: {r.commitment_id} [{r.cause}] {how}; {p95}, deadline "
-                      f"{r.latest_finish:%H:%M}; now {seg.start:%H:%M}–{seg.end:%H:%M} @ {seg.gbps:g} Gbps on "
-                      f"{r.commitment.circuit_id}")
+        if not out.get("deviations"):
+            print(f"    [detection] checked {', '.join(out.get('checked', [])) or 'nothing'}: no deviation")
+        print_runtime_outcome(out)
         return out
 
     def finishes(self, *instance_ids):

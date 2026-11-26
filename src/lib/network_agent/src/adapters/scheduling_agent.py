@@ -1,9 +1,18 @@
 """Provisional contracts with the scheduling agent; production callers must supply real implementations."""
 
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 
 from ..models.schemas import RepairDecision, RepairProposal, TransferRequest
+
+
+TransferStatus = Literal["running", "finished", "not_started", "unknown"]
+
+
+class TransferStatusSource(Protocol):
+    def transfer_status(self, workflow_id: str, transfer_id: str, now: datetime) -> TransferStatus:
+        """Look up the execution state without changing the transfer or its reservation."""
+        ...
 
 
 # SchedulingAgent should provide this API

@@ -1,11 +1,11 @@
 """Parameters, time helper, demo topology and agent setup shared by the tests."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from ..src.adapters.forecast_inputs import MockForecastInputs
 from ..src.adapters.sense import MockSense
 from ..src.adapters.transfer_controller import MockTransferController
-from ..src.adapters.telemetry import MockFlows, MockTelemetry
+from ..src.adapters.telemetry import MockTelemetry
 from ..src.context.context import AgentContext
 from ..src.graphs.protocol.commit import build_commit_graph
 from ..src.graphs.protocol.modify import build_modify_graph
@@ -15,7 +15,7 @@ from ..src.graphs.protocol.reserve import build_reserve_graph
 from ..src.graphs.runtime.runtime import build_runtime_graph
 from ..src.models.config import load_config
 from ..src.models.schemas import (CommitRequest, ModifyRequest, QueryRequest, RateSegment, ReleaseRequest,
-                                  RepairDecision, ReserveRequest, TimeWindow, TransferRequest)
+                                  RepairDecision, ReserveRequest, TelemetryAlert, TimeWindow, TransferRequest)
 from ..src.models.topology import Topology
 from ..src.planning.estimate import IdealRateModel
 from ..src.sim.sim import MockNetwork
@@ -91,7 +91,7 @@ def make_ctx(net):
     return AgentContext(cfg=cfg, topology=net.topology, ledger=CapacityLedger(net.topology, cfg, origin=t(9)),
                         telemetry=CountingTelemetry(net, validity_seconds=300),
                         sense=MockSense(net, vlan_range=(3001, 3010)), rate_model=IdealRateModel(),
-                        flows=MockFlows(net), forecast_inputs=MockForecastInputs(net),
+                        forecast_inputs=MockForecastInputs(net),
                         repair_coordinator=ApproveFirstForTests(),
                         transfer_controller=MockTransferController(net))
 
@@ -179,6 +179,17 @@ def runtime(ctx, event, now, policy=None):
 
 
 TICK = {"kind": "tick"}
+
+
+def link_alert(kind, link_id, at, **changes):
+    fields = dict(alert_id=kind, kind=kind, link_id=link_id, start=at, observed_at=at, source="mock")
+    return TelemetryAlert(**(fields | changes))
+
+
+def flow_alert(rate, at=t(10), flow_id="si-1"):
+    return TelemetryAlert(alert_id="flow", kind="flow_below_rate", flow_id=flow_id,
+                          start=at - timedelta(minutes=1), end=at, measured_gbps=rate,
+                          observed_at=at, source="mock")
 
 
 def visited(ctx, event, now, policy=None):

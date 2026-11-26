@@ -73,7 +73,7 @@ class MockSense:
 
     Admission looks at the time from now on only, and a modify only at what it adds (see added_spans):
     an instance keeps what it was granted even where the network has since come to give less (an
-    outage, congestion), as a real controller does not revoke a granted reservation."""
+    outage or capacity shortfall), as a real controller does not revoke a granted reservation."""
 
     network: MockNetwork
     vlan_range: tuple[int, int]                       # VLAN pool [first, last]

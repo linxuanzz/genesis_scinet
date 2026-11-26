@@ -17,17 +17,17 @@ Layout (src/, one folder per layer; a layer imports only from the layers listed 
                 circuit.py     placement → SENSE circuit and ServiceIntent (one new circuit per offer)
     sim/        sim.py         simulated network (stand-in for the digital twin: background traffic, link
                                outages, our transfers' actual progress)
-    adapters/   telemetry.py   TelemetrySource interface + mock; provisional FlowSource and alert mocks
+    adapters/   telemetry.py   link measurements and alert mocks
                 sense.py       SenseAdapter interface + mock (SENSE-O / NDT / Mininet are interchangeable)
     context/    context.py     runtime context shared by the graphs (ledger, topology, external interfaces,
                                reservations and commitments)
     shared/     operations.py  state-changing steps on what we hold (modify in place, open a new circuit),
                                shared by graph A's branches and graph B's repairs
                 reclaim.py     giving back what we hold: shared by release and the expiry sweep
-    runtime/    deviation.py   graph B's detection: which commitments deviate, and why
-                forecast.py    graph B's forecast: the rate a commitment can expect from now on, p50 / p95
-                repair.py      graph B's triage, repair plan, repairs (extend / raise_rate / reroute / borrow)
-                               and reports
+                link_state.py  refresh observations and scheduled capacity for graphs A and B
+    runtime/    detection.py   find reservations affected by link problems or reported low throughput
+                repair.py      reactive reroute, scheduler-approved borrowing, and reports
+                forecast.py    standalone forecasting prototype and workflow-simulation demand view
     graphs/     protocol/      graph A: protocol.py (entry point: dedupe, sweep, route, remember) + query.py,
                                reserve.py, commit.py, release.py, modify.py, common.py
                 runtime/       graph B: runtime.py

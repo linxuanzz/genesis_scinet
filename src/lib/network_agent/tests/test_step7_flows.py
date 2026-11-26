@@ -9,9 +9,9 @@ from datetime import timedelta
 import pytest
 from pydantic import ValidationError
 
-from ..src.adapters.telemetry import MockAlerts, MockFlows
+from ..src.adapters.telemetry import MockAlerts
 from ..src.models.config import load_config
-from ..src.models.schemas import RUNTIME_EVENT, FlowProgress, Subscribe, TelemetryAlert, Tick
+from ..src.models.schemas import RUNTIME_EVENT, Subscribe, TelemetryAlert, Tick
 from ..src.models.topology import Topology
 from ..src.sim.sim import MockNetwork
 from .helpers import CFG, L2, MAIN, TOPO, make_committed_ctx, make_net, t
@@ -67,7 +67,7 @@ def test_bytes_only_move_inside_the_reservation(net):
     assert trace.first_byte == t(10) and trace.sent == pytest.approx(18 * TB)   # and nothing after 11:00
 
 
-def test_congestion_outage_and_slowdown(net):
+def test_background_traffic_outage_and_slowdown(net):
     """min(reserved, what the tightest hop leaves) × the factor outside the links."""
     ours(net, "si-1", 40)
     net.start_flow("si-1", t(9), 50 * TB)
@@ -105,14 +105,6 @@ def test_bad_flow_input(net):
         net.add_slowdown("si-1", t(9), t(10), 1.5)
 
 
-def test_mock_flows_reports_progress(net):
-    ctx = make_committed_ctx(net)
-    net.start_flow("si-1", t(9, 20), 50 * TB)
-    p = ctx.flows.progress("si-1", t(10))
-    assert isinstance(ctx.flows, MockFlows)
-    assert (p.flow_id, p.started_at, p.bytes_sent, p.sampled_at) == ("si-1", t(9, 20), 12 * TB, t(10))
-
-
 # ── alerts ────────────────────────────────────────────────────────────────
 
 def test_link_state_alerts_once_per_change(net):
@@ -146,15 +138,38 @@ def test_flow_alerts(net):
     net.add_outage("L3", t(9, 2), t(9, 4))
     alerts = MockAlerts(net)
     subs = [Subscribe(kind="flow_below_rate", targets=["si-1"], threshold_gbps=36, min_duration_seconds=60),
-            Subscribe(kind="flow_stalled", targets=["si-1"], min_duration_seconds=60),
-            Subscribe(kind="flow_finished", targets=["si-1"])]
+            Subscribe(kind="flow_stalled", targets=["si-1"], min_duration_seconds=60)]
     slow = alerts.poll(subs, t(9, 1))
     assert [(a.kind, a.measured_gbps) for a in slow] == [("flow_below_rate", 20)]
     assert "threshold_gbps" not in slow[0].model_dump(mode="json")
     assert [a.kind for a in alerts.poll(subs, t(9, 3))] == ["flow_stalled"]   # below rate continues: not resent
-    done = alerts.poll(subs, t(10))
-    finish = t(9, 4) + timedelta(seconds=(2 * TB - gb_per_s(20) * 120) / gb_per_s(40))
-    assert [(a.kind, a.start) for a in done] == [("flow_finished", finish)]
+    assert alerts.poll(subs, t(9, 5)) == []                     # traffic resumes for the whole window
+    assert {a.kind for a in alerts.poll(subs, t(10))} == {"flow_stalled", "flow_below_rate"}
+
+
+def test_zero_traffic_is_identical_after_completion_and_during_a_stall(net):
+    ours(net, "completed", 40)
+    ours(net, "stopped", 40)
+    net.start_flow("completed", t(9), TB + 1)
+    net.start_flow("stopped", t(9), 50 * TB)
+    net.add_slowdown("stopped", t(9, 5), t(11), 0)
+    assert net.flow_trace("completed", t(10)).finished_at is not None
+    assert net.flow_trace("stopped", t(10)).finished_at is None
+
+    [completed, stopped] = MockAlerts(net).poll([
+        Subscribe(kind="flow_stalled", targets=["completed", "stopped"], min_duration_seconds=60),
+    ], t(10))
+    assert [a.flow_id for a in (completed, stopped)] == ["completed", "stopped"]
+    assert all((a.kind, a.start, a.end) == ("flow_stalled", t(9, 59), t(10)) for a in (completed, stopped))
+
+
+def test_telemetry_needs_a_full_window_even_if_no_bytes_have_flowed_yet(net):
+    ours(net, "si-1", 40, start=t(10), end=t(11))
+    sub = Subscribe(kind="flow_stalled", targets=["si-1"], min_duration_seconds=60)
+    alerts = MockAlerts(net)
+    assert not alerts.poll([sub], t(10))
+    [alert] = alerts.poll([sub], t(10, 1))
+    assert (alert.start, alert.end) == (t(10), t(10, 1))
 
 
 # ── schemas ───────────────────────────────────────────────────────────────
@@ -170,6 +185,7 @@ def alert(**over):
     {"kind": "flow_stalled", "link_id": None},                  # a flow alert without its flow
     {"kind": "link_capacity_below"},                            # no measured value
     {"kind": "flow_below_rate", "link_id": None, "flow_id": "si-1"},  # no measured value
+    {"kind": "flow_finished", "link_id": None, "flow_id": "si-1"},
     {"end": t(9)},                                              # end before start
 ])
 def test_bad_alerts(over):
@@ -193,6 +209,7 @@ def test_threshold_alert_message_contains_measurement_only(target):
     {"kind": "link_down", "targets": [L2, L2]},
     {"kind": "flow_below_rate", "targets": ["si-1"], "min_duration_seconds": 60},          # no threshold
     {"kind": "flow_stalled", "targets": ["si-1"]},                                          # no window
+    {"kind": "flow_finished", "targets": ["si-1"]},
     {"kind": "link_down", "targets": [L2], "threshold_gbps": 10},
     {"kind": "link_capacity_below", "targets": [L2], "threshold_gbps": 10, "start": t(10)},
     {"kind": "link_down", "targets": [L2], "start": t(10), "end": t(11)},
@@ -200,13 +217,6 @@ def test_threshold_alert_message_contains_measurement_only(target):
 def test_bad_subscriptions(fields):
     with pytest.raises(ValidationError):
         Subscribe(**fields)
-
-
-def test_flow_progress_consistency():
-    with pytest.raises(ValidationError):
-        FlowProgress(flow_id="si-1", started_at=None, bytes_sent=1, sampled_at=t(10), source="mock")
-    with pytest.raises(ValidationError):
-        FlowProgress(flow_id="si-1", started_at=t(11), bytes_sent=0, sampled_at=t(10), source="mock")
 
 
 def test_runtime_event_parses_both_kinds():

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from src.lib.network_agent.src.adapters.forecast_inputs import MockForecastInputs
 from src.lib.network_agent.src.adapters.sense import MockSense
-from src.lib.network_agent.src.adapters.telemetry import MockFlows, MockTelemetry
+from src.lib.network_agent.src.adapters.telemetry import MockTelemetry
 from src.lib.network_agent.src.adapters.transfer_controller import MockTransferController
 from src.lib.network_agent.src.context.context import AgentContext
 from src.lib.network_agent.src.models.config import load_config
@@ -50,7 +50,7 @@ def build(config: dict):
     ctx = AgentContext(cfg=cfg, topology=topology, ledger=CapacityLedger(topology, cfg, origin=min(starts)),
                        telemetry=MockTelemetry(net, validity_seconds=config["telemetry_validity_seconds"]),
                        sense=MockSense(net, vlan_range=tuple(config["sense_vlan_range"])), rate_model=IdealRateModel(),
-                       flows=MockFlows(net), forecast_inputs=MockForecastInputs(net),
+                       forecast_inputs=MockForecastInputs(net),
                        repair_coordinator=ApproveFirst(), transfer_controller=MockTransferController(net))
     workflow = load_workflow(ROOT / config["trace"])
     placement = place(workflow, config["program_sites"], config["data_site"])

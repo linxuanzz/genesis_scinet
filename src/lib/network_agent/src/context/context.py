@@ -14,10 +14,8 @@ The three books form a chain, each entry pointing back to the previous one by id
 Two smaller books serve the expiry sweep (reclaim.py): ``orphans``, SENSE instances that a failed reserve
 could not cancel, and ``expired_queries``, so that a reserve against a dropped query is told it expired.
 ``answered`` caches successful replies so that graph A can answer a resent request (step 5b).
-``unplanned_outages`` records links found down outside the maintenance calendar, from which the network
-forecast (runtime/forecast.py) estimates how long they stay down. ``progress_seen`` keeps the last
-progress reading of each flow, from which graph B derives its recent
-rate (step 7); ``committed()`` lists what graph B watches. ``failed_repairs`` postpones identical repair
+``link_states`` records the latest confirmed link transitions. ``committed()`` lists what graph B
+watches. ``failed_repairs`` postpones identical repair
 attempts until conditions change or a retry is due. ``reported_unresolved`` independently suppresses
 duplicate reports to the scheduling agent.
 """
@@ -31,11 +29,11 @@ from typing import Literal
 
 from ..adapters.sense import SenseAdapter
 from ..adapters.forecast_inputs import ForecastInputs
-from ..adapters.scheduling_agent import RepairCoordinator, SciNetDemandSource
+from ..adapters.scheduling_agent import RepairCoordinator, SciNetDemandSource, TransferStatusSource
 from ..adapters.transfer_controller import TransferController
-from ..adapters.telemetry import FlowSource, TelemetrySource
+from ..adapters.telemetry import TelemetrySource
 from ..models.config import NetAgentConfig
-from ..models.schemas import (Cause, Commitment, DeviationReport, FlowProgress, Msg, RepairProposal,
+from ..models.schemas import (Cause, Commitment, DeviationReport, Msg, RepairProposal,
                               ServiceIntent, TransferRequest)
 from ..models.topology import Path, Topology
 from ..planning.estimate import RateModel
@@ -128,22 +126,25 @@ class AlertKey:
 
 
 @dataclass(frozen=True)
+class LinkState:
+    up: bool
+    changed_at: datetime
+    observed_at: datetime
+    end: datetime | None = None
+
+
+@dataclass(frozen=True)
 class RepairConditions:
     """Inputs to a repair decision; observation timestamps deliberately do not participate in equality."""
 
     cause: Cause
     links: tuple[str, ...]
     commitment: Commitment
-    request: TransferRequest
-    remaining_bytes: int
-    cap_gbps: float | None
-    deadline: datetime
     reroute_ready: bool
     paths: tuple[Path, ...]
     # (directed link, slot, up, capacity without us, our bookings)
     capacity: tuple[tuple[str, int, bool, float, float], ...]
-    # Borrow also depends on each possible lender's progress and eligibility.
-    lenders: tuple[tuple[Commitment, TransferRequest, int, bool], ...]
+    lenders: tuple[Commitment, ...]
 
 
 @dataclass(frozen=True)
@@ -160,14 +161,11 @@ class AgentContext:
     telemetry: TelemetrySource
     sense: SenseAdapter
     rate_model: RateModel
-    flows: FlowSource                                                 # transfer progress (step 7, provisional)
     forecast_inputs: ForecastInputs                                   # calendar, registered reservations, baseline
-    scinet_demand: SciNetDemandSource | None = None                   # forecast part B; placeholder, unused yet
+    scinet_demand: SciNetDemandSource | None = None                   # optional workflow-simulation input
     repair_coordinator: RepairCoordinator | None = None
     transfer_controller: TransferController | None = None
     repair_proposals: list[RepairProposal] = field(default_factory=list)  # current invocation only
-    repair_deadlines: dict[str, datetime] = field(default_factory=dict)   # scheduler's tightened constraints
-    repair_constraint_commitments: dict[str, Commitment] = field(default_factory=dict)
     last_reroute: dict[str, datetime] = field(default_factory=dict)
     offer_book: dict[str, QueriedOffer] = field(default_factory=dict)
     reservations: dict[str, Reservation] = field(default_factory=dict)
@@ -175,12 +173,12 @@ class AgentContext:
     orphans: dict[str, str] = field(default_factory=dict)            # instance_id → its booking, kept until cancelled
     expired_queries: set[str] = field(default_factory=set)            # query_ids whose offers were dropped
     answered: dict[tuple[str, str], Answered] = field(default_factory=dict)   # (verb, request id) → Answered
-    progress_seen: dict[str, FlowProgress] = field(default_factory=dict)       # instance_id → last reading
     failed_repairs: dict[str, FailedRepair] = field(default_factory=dict)
     reported_unresolved: dict[str, DeviationReport] = field(default_factory=dict)
     processed_alerts: dict[AlertKey, datetime] = field(default_factory=dict)  # successful alerts → cache expiry
-    unplanned_outages: dict[str, datetime] = field(default_factory=dict)  # directed link → when it went down
-                                                                      # (not in the calendar); read by the forecast
+    link_states: dict[str, LinkState] = field(default_factory=dict)
+    unplanned_outages: dict[str, datetime] = field(default_factory=dict)  # standalone forecast prototype
+    transfer_status_source: TransferStatusSource | None = None
     _seq: dict[str, Iterator[int]] = field(init=False, repr=False, default_factory=lambda: defaultdict(lambda: count(1)))
 
     def new_id(self, prefix: str) -> str:

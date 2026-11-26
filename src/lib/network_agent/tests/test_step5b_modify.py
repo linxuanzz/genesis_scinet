@@ -140,7 +140,7 @@ def test_sense_refusal_restores_the_ledger(net, ctx):
     """Background traffic appears on L2 13:00–14:00; at 09:01 the samples are still fresh, so only SENSE
     sees it and refuses 100 Gbps until 14:00."""
     reserve(ctx, "q1/T1/2", ttl_seconds=600)
-    net.add_background(L2, t(13), t(14), 30)
+    net.add_background(L2, t(13), t(14), 30, registered=False)
     out = build_modify_graph().invoke({"raw": ModifyRequest(
         request_id="m1", reserve_id="rsv-1", offer_id="q1/T1/2",
         rate_profile=[RateSegment(start=t(12), end=t(14), gbps=100)]).model_dump(), "now": t(9, 1)}, context=ctx)

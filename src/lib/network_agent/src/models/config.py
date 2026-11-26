@@ -26,9 +26,8 @@ class NetAgentConfig(BaseModel):
     event_dedup_seconds: PositiveInt   # suppress identical successfully processed alerts for this long
     reroute_cooldown_seconds: PositiveInt  # minimum time between confirmed path switches of one commitment
     rate_step_gbps: PositiveFloat     # offer rates are rounded to this step (slide 7's 40 / 100 / 20 Gbps are all multiples of 10)
-    progress_lag_tolerance: Annotated[float, Field(ge=0, lt=1)]   # graph B: a transfer deviates once its throughput
-                                      # falls short of the reserved rate, or its remaining bytes exceed what the
-                                      # reservation can still carry, by more than this fraction (step 7)
+    progress_lag_tolerance: Annotated[float, Field(ge=0, lt=1)]   # tolerated fractional shortfall in a flow alert
+    # Standalone forecasting prototype. Neither execution graph reads these parameters.
     forecast_validity_seconds: PositiveInt   # a forecast value is recomputed this long after it was computed
     forecast_decay_seconds: PositiveFloat    # how fast the forecast moves from the current measurement to the
                                       # statistical baseline: weight on the measurement = exp(-lead time / this)

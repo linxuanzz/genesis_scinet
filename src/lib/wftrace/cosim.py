@@ -302,9 +302,9 @@ class Cosimulation:
                 deviations += len(out.get("deviations", []))
                 reports += sum(len(rs) for rs in out.get("reports", {}).values())
                 for d in out.get("deviations", []):
-                    branch = "slow" if d.slow else "overrun" if d.overrun else "link"
+                    branch = "flow" if d.measured_gbps is not None else "link"
                     findings.append(f"{now:%H:%M:%S} deviation {d.committed.commitment.transfer_id} ({branch}, {d.cause}, "
-                                    f"recent {d.recent_gbps} Gbps)")
+                                    f"measured {d.measured_gbps} Gbps)")
                 for rs in out.get("reports", {}).values():
                     findings += [f"{now:%H:%M:%S} report {r.transfer_id} {r.outcome} {r.action or ''}" for r in rs]
                 self._forecast_demand(now, would_not_fit)

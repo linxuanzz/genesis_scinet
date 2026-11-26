@@ -119,7 +119,7 @@ def test_recheck_catches_capacity_lost_since_query(net, ctx):
 def test_sense_refusal_rolls_back_the_whole_group(net, ctx):
     """Same kind of change, but at 09:01 the samples are still fresh, so the ledger does not know yet.
     SENSE accepts the first offer and refuses the second; the first must be cancelled and both bookings returned."""
-    net.add_background(L2, t(12), t(13), 30)                   # 12:00–13:00 only 70 left; q1/T1/2 needs 100
+    net.add_background(L2, t(12), t(13), 30, registered=False)                   # 12:00–13:00 only 70 left; q1/T1/2 needs 100
     out = reserve(ctx, "q1/T2/1", "q1/T1/2", now=t(9, 1))
     assert out["refreshed"] == []
     assert out["response"].code == "sense_failure"
@@ -130,7 +130,7 @@ def test_sense_refusal_rolls_back_the_whole_group(net, ctx):
 def test_failed_cancel_is_reported(net, ctx):
     """If cancelling during rollback also fails, the error says what is left held in SENSE. That instance
     becomes an orphan and keeps its booking (step 5b: the sweep cancels it); the other booking is returned."""
-    net.add_background(L2, t(12), t(13), 30)
+    net.add_background(L2, t(12), t(13), 30, registered=False)
     ctx.sense.fail_next("cancel")
     resp = reserve(ctx, "q1/T2/1", "q1/T1/2", now=t(9, 1))["response"]
     assert resp.code == "sense_failure" and "cancel also failed" in resp.detail and "si-1" in resp.detail

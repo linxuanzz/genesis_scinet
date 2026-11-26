@@ -27,7 +27,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
 from ...adapters.sense import SenseError
-from ...runtime.forecast import refresh
+from ...shared.link_state import refresh
 from ...context.context import AgentContext, Reservation, ReservedOffer
 from ...models.schemas import ErrorResponse, ModifyAck, ModifyRequest, ServiceIntent
 from ...planning.placement import Placement
@@ -89,7 +89,7 @@ def validate_modify(state: ModifyState, runtime: Runtime[AgentContext]) -> dict:
 def recheck_capacity(state: ModifyState, runtime: Runtime[AgentContext]) -> dict:
     """Refresh stale observations over the new time range, so that ledger_replace checks current numbers."""
     ctx, p = runtime.context, state["placement"]
-    return {"refreshed": refresh(ctx, [(p.path, p.start, p.end)], state["now"]).refreshed}
+    return {"refreshed": refresh(ctx, [(p.path, p.start, p.end)], state["now"])}
 
 
 def ledger_replace(state: ModifyState, runtime: Runtime[AgentContext]) -> dict:
@@ -114,7 +114,7 @@ def sense_modify(state: ModifyState, runtime: Runtime[AgentContext]) -> dict:
 
 
 def ledger_restore(state: ModifyState, runtime: Runtime[AgentContext]) -> dict:
-    """SENSE refused: put the old profile back. It fits, since nothing else changed in between."""
+    """SENSE refused: restore the local profile that SENSE still holds."""
     restore_booking(runtime.context, state["reserved_offer"], state["now"])
     return {}
 

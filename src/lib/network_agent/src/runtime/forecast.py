@@ -1,7 +1,7 @@
-"""Network forecast: what capacity non-SciNet traffic leaves us on each link, slot by slot, from now on.
+"""Standalone forecast prototype: what capacity non-SciNet traffic leaves us on each link, slot by slot, from now on.
 
-It keeps the ledger's ``observed`` filled and up to date; detection only reads it. Graph A reads the same
-ledger, so planning and runtime see one picture.
+Graphs A and B use current observations and known schedules. The workflow simulation can call
+forecast_scinet_demand independently.
 
 Who writes which slot:
 
@@ -37,7 +37,7 @@ Entry points, both returning the slots holding our bookings that went from enoug
 the pessimistic value (``ForecastUpdate.short``):
 
     refresh(ctx, spans, now)          before reading the ledger over some spans (graph A and graph B)
-    update_forecast(ctx, event, now)  graph B's first step: a tick recomputes the expired forecast values;
+    update_forecast(ctx, event, now)  optional event driver: a tick recomputes the expired forecast values;
                                       a link alert re-measures the link and recomputes its forecast right
                                       away, without waiting for the affected slots to arrive
 """
@@ -48,9 +48,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from ..context.context import AgentContext
+from ..shared.link_state import alerted_links, peak_gbps, refresh as refresh_link_state
 from ..models.schemas import FLOW_ALERTS, TelemetryAlert, Tick, TransferRequest
 from ..planning.placement import bytes_at
-from ..models.topology import Path, Topology
+from ..models.topology import Path
 from ..state.ledger import EPS_GBPS, CapacityLedger, Observation
 
 FORECAST = "forecast"                             # Observation.source of the values written here
@@ -90,7 +91,7 @@ def refresh(ctx: AgentContext, spans: Iterable[tuple[Path, datetime, datetime]],
 
 
 def update_forecast(ctx: AgentContext, event: Tick | TelemetryAlert, now: datetime) -> ForecastUpdate:
-    """Graph B's update_forecast. A tick: recompute every link with an expired future slot. A link alert:
+    """Prototype event driver. A tick: recompute every link with an expired future slot. A link alert:
     note an outage starting or ending, re-measure the link now and recompute its forecast. A flow alert:
     nothing (it is about one transfer, not a link)."""
     ledger = ctx.ledger
@@ -254,7 +255,7 @@ def forecast_scinet_demand(ctx: AgentContext, now: datetime) -> DemandForecast |
                    min(ctx.topology.links[link].capacity_gbps for link in paths[0]))
         end = start + timedelta(seconds=math.ceil(request.bytes / bytes_at(gbps, 1)))
         expected.append(ExpectedTransfer(request, paths[0], gbps, start, min(end, ledger.horizon_end)))
-    refresh(ctx, [(e.path, e.start, e.end) for e in expected], now)
+    refresh_link_state(ctx, [(e.path, e.start, e.end) for e in expected], now)
     demand: dict[tuple[str, int], float] = {}
     cells: dict[str, list[tuple[str, int]]] = {}
     for e in expected:
@@ -282,11 +283,6 @@ def first_future_slot(ledger: CapacityLedger, now: datetime) -> int:
     return 0 if now < ledger.origin else ledger.n_slots
 
 
-def alerted_links(topology: Topology, link_id: str) -> list[str]:
-    """An alert may name a directed link or a physical one (then both directions)."""
-    return sorted(directed for directed, link in topology.links.items() if link_id in (directed, link.link_id))
-
-
 def enough(ledger: CapacityLedger, link: str, slot: int) -> bool | None:
     """Whether the slot gives what we booked on the hop (pessimistic value); None if we booked nothing."""
     own = ledger.own(link, slot)
@@ -298,12 +294,6 @@ def enough(ledger: CapacityLedger, link: str, slot: int) -> bool | None:
 
 def newly_short(ledger: CapacityLedger, cells: list[tuple[str, int]], before: dict) -> ShortSlots:
     return {cell for cell in cells if before[cell] is True and enough(ledger, *cell) is False}
-
-
-def peak_gbps(usages: list[tuple[datetime, datetime, float]], start: datetime, end: datetime) -> float:
-    """The highest total rate the usages reach at any instant of [start, end)."""
-    instants = {start} | {a for a, _, _ in usages if start < a < end}
-    return max((sum(g for a, b, g in usages if a <= at < b) for at in instants), default=0.0)
 
 
 def _planned_down(ctx: AgentContext, link: str, now: datetime) -> bool:

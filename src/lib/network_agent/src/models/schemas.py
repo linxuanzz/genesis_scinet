@@ -291,8 +291,7 @@ class LinkSample(Msg):
     computes available = observed − own from it; if a data source's number already has our own
     bookings deducted, that source's adapter must add them back, or they would be deducted twice.
 
-    Telemetry is asked only about past and current slots (it measures). Future slots are written by the
-    network forecast (runtime/forecast.py), not from samples.
+    The agent queries telemetry for the current state. Later slots use known schedules and topology.
     """
 
     link_id: str                      # directed link id, e.g. "L2:esnet-chi>esnet-atl"
@@ -321,29 +320,9 @@ class LinkSample(Msg):
 # Open questions: what a flow_id is (our SENSE instance id, a VLAN, a 5-tuple); what to fall back on
 # when the network cannot measure per flow (link-level only); whether recoveries are pushed too.
 
-class FlowProgress(Msg):
-    """PROVISIONAL. How far one of our transfers has got, as measured by telemetry. flow_id is our SENSE
-    instance id for now. The rate is not reported: the network agent derives it from two readings."""
-
-    flow_id: str
-    started_at: AwareDatetime | None                  # when the first byte moved; None: not started yet
-    bytes_sent: NonNegativeInt
-    sampled_at: AwareDatetime
-    source: str                                       # "telemetry" | "mock" | ...
-
-    @model_validator(mode="after")
-    def _consistent(self):
-        if self.started_at is None and self.bytes_sent:
-            raise ValueError("a flow that has not started has sent nothing")
-        if self.started_at is not None and self.started_at > self.sampled_at:
-            raise ValueError("started_at must not follow sampled_at")
-        return self
-
-
-AlertKind = Literal["link_down", "link_up", "link_capacity_below", "flow_below_rate", "flow_finished",
-                    "flow_stalled"]
+AlertKind = Literal["link_down", "link_up", "link_capacity_below", "flow_below_rate", "flow_stalled"]
 LINK_ALERTS: frozenset[str] = frozenset({"link_down", "link_up", "link_capacity_below"})
-FLOW_ALERTS: frozenset[str] = frozenset({"flow_below_rate", "flow_finished", "flow_stalled"})
+FLOW_ALERTS: frozenset[str] = frozenset({"flow_below_rate", "flow_stalled"})
 _THRESHOLD_ALERTS = frozenset({"link_capacity_below", "flow_below_rate"})   # subscription threshold; alert measured value
 
 
@@ -355,8 +334,7 @@ class TelemetryAlert(Msg):
         link_down / link_up    a link changed state; end is unknown while it is down
         link_capacity_below    capacity available without us (as in LinkSample) fell below the threshold
         flow_below_rate        a flow's throughput stayed below the threshold over [start, end)
-        flow_finished          a flow completed
-        flow_stalled           a flow made no progress over [start, end)
+        flow_stalled           telemetry observed no traffic for this flow over [start, end)
     """
 
     alert_id: str
@@ -423,8 +401,8 @@ RUNTIME_EVENT: TypeAdapter[Tick | TelemetryAlert] = TypeAdapter(RuntimeEvent)
 
 # ── network agent → scheduling agent: runtime (step 7) ────────────────────
 
-Cause = Literal["link_down", "congestion", "late_start", "unlocated"]
-RepairAction = Literal["extend", "increase", "reroute", "lend"]
+Cause = Literal["link_down", "Capacity_Shortfall", "unlocated"]
+RepairAction = Literal["extend", "increase", "reroute", "lend", "restore"]
 
 
 class RepairChange(Msg):
@@ -433,15 +411,18 @@ class RepairChange(Msg):
     commitment_before: Commitment
     path: list[str]
     rate_profile_after: list[RateSegment]
-    predicted_finish_before: AwareDatetime | None
-    predicted_finish_after: AwareDatetime
+    predicted_finish_before: AwareDatetime | None = None
+    predicted_finish_after: AwareDatetime | None = None
     latest_finish: AwareDatetime
 
     @model_validator(mode="after")
     def _consistent(self):
         _check_profile(self.rate_profile_after)
-        if not self.rate_profile_after or self.predicted_finish_after > self.latest_finish:
-            raise ValueError("repair must finish within the request deadline")
+        if not self.rate_profile_after:
+            raise ValueError("proposed reservation needs a rate profile")
+        end = self.predicted_finish_after or self.rate_profile_after[-1].end
+        if end > self.latest_finish:
+            raise ValueError("proposed reservation exceeds the request deadline")
         return self
 
 
@@ -451,7 +432,7 @@ class RepairProposal(Msg):
     proposal_id: str
     kind: Literal["extend", "borrow"]
     target_commitment_id: str
-    target_action: Literal["extend", "increase"]
+    target_action: Literal["extend", "increase", "restore"]
     effective_at: AwareDatetime
     changes: list[RepairChange]
 
@@ -467,7 +448,7 @@ class RepairProposal(Msg):
 
 
 class RepairDecision(Msg):
-    """PROVISIONAL. None rejects all offered plans; a tighter target deadline constrains subsequent attempts."""
+    """PROVISIONAL. None rejects all offered plans; a tighter deadline constrains the selected allocation."""
 
     proposal_id: str | None = None
     reason: str = ""
@@ -475,19 +456,10 @@ class RepairDecision(Msg):
 
 
 class DeviationReport(Msg):
-    """Graph B's report on one commitment that its reservation no longer covers (slides 12, 20).
+    """A network repair or an observation that needs scheduler attention.
 
-        outcome = repaired     the commitment still holds after a local repair; ``commitment`` is the
-                               updated one, ``action`` the repair: extend (same circuit, later end),
-                               increase (same circuit, higher rate), reroute (a new circuit on another
-                               path, so a new circuit_id and VLAN), or lend (this commitment gave slack to
-                               the higher-priority ``lent_to`` and still finishes by its latest_finish)
-        outcome = unresolved   no local repair keeps it; its resources are left as they are and the
-                               scheduling agent decides (R4, through graph A); ``commitment`` as it stands
-
-    The slides' at_risk corresponds to unresolved. The predicted finish is under the updated reservation
-    when repaired; when unresolved it is the finish if the circuit were kept at its rate past its end,
-    None if not even by the ledger's horizon.
+    ``repaired`` describes the network allocation. Application completion estimates are optional.
+    ``needs_transfer_status`` asks the scheduler to reconcile a zero-traffic observation with execution state.
     """
 
     commitment_id: str
@@ -498,8 +470,10 @@ class DeviationReport(Msg):
     outcome: Literal["repaired", "unresolved"]
     action: RepairAction | None = None                # repaired only
     lent_to: str | None = None                        # action == "lend": the commitment id that got the slack
-    predicted_finish_p50: AwareDatetime | None
-    predicted_finish_p95: AwareDatetime | None
+    predicted_finish_p50: AwareDatetime | None = None
+    predicted_finish_p95: AwareDatetime | None = None
+    measured_gbps: NonNegativeFloat | None = None
+    needs_transfer_status: bool = False
     latest_finish: AwareDatetime
     commitment: Commitment
 
@@ -513,8 +487,6 @@ class DeviationReport(Msg):
             raise ValueError("give both predicted finishes or neither")
         if self.predicted_finish_p50 is not None and self.predicted_finish_p50 > self.predicted_finish_p95:
             raise ValueError("need predicted_finish_p50 <= predicted_finish_p95")
-        if self.outcome == "repaired" and self.predicted_finish_p95 is None:
-            raise ValueError("a repaired commitment has a predicted finish")
         if self.commitment.commitment_id != self.commitment_id:
             raise ValueError("commitment.commitment_id must match")
         return self

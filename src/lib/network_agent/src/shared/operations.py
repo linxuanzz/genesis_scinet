@@ -37,9 +37,8 @@ def change_circuit(ctx: AgentContext, reserved_offer: ReservedOffer, p: Placemen
 
 
 def restore_booking(ctx: AgentContext, reserved_offer: ReservedOffer, now: datetime) -> None:
-    """Put the reserved offer's old profile back after SENSE refused a change. It fits: nothing else changed
-    in between."""
-    ctx.ledger.replace(reserved_offer.booking_id, reserved_offer.placement.rate_profile, now)
+    """Restore the booking that SENSE still holds after refusing the tentative change."""
+    ctx.ledger.restore(reserved_offer.booking_id, reserved_offer.placement.rate_profile, now)
 
 
 def record_change(ctx: AgentContext, r: Reservation, old: ReservedOffer, new: ReservedOffer) -> Commitment | None:
@@ -116,14 +115,14 @@ def make_commitment(ctx: AgentContext, reserved_offer: ReservedOffer, s: Service
                       binding=EndpointBinding(transfer_id=req.id, src_uri=src.uri, dst_uri=dst.uri, vlan=s.vlan))
 
 
-def open_circuit(ctx: AgentContext, old: ReservedOffer, p: Placement, nbytes: int, booking_id: str, alias: str,
+def open_circuit(ctx: AgentContext, old: ReservedOffer, p: Placement, booking_id: str, alias: str,
                  now: datetime) -> ReservedOffer:
-    """A new, committed circuit for ``old``'s transfer (its remaining nbytes) along the placement: hold in
+    """A new, committed circuit for ``old``'s transfer along the placement: hold in
     the ledger, propagate, commit, confirm. Raises InsufficientCapacity or SenseError with everything
     undone (an instance that fails to cancel is left as an orphan for the sweep). The old circuit is
     untouched: closing it is the caller's step (make-before-break)."""
     ctx.ledger.pending(booking_id, p.path, p.rate_profile)
-    req = old.request.model_copy(update={"bytes": nbytes})
+    req = old.request
     intent = compile_intent(p, req.src, req.dst, alias=alias)
     instances, failure = propagate_intents(ctx.sense, {"new": intent}, now)
     if failure is not None:

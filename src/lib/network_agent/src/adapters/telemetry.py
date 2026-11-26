@@ -1,14 +1,4 @@
-"""Telemetry interface: where the network agent pulls link capacity and state from (slide 10).
-
-The network agent depends only on the ``TelemetrySource`` interface; whether a mock, the Telemetry
-Agent or SENSE / Prometheus sits behind it is transparent to the agent. Telemetry measures: it is
-asked only about past and current slots. Future slots come from the network forecast
-(runtime/forecast.py), which also decides when to pull (``forecast.refresh``).
-
-Step 7 adds, for the runtime graph, two PROVISIONAL pieces not yet agreed with the Telemetry Agent:
-``FlowSource.progress`` (how far one of our transfers has got) and the alerts of ``schemas.TelemetryAlert``.
-``MockFlows`` and ``MockAlerts`` produce both from the simulated network.
-"""
+"""Link measurements and alert subscriptions for the reactive network agent."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -16,7 +6,7 @@ from datetime import datetime, timedelta
 from itertools import count
 from typing import Protocol
 
-from ..models.schemas import FlowProgress, LinkSample, Subscribe, TelemetryAlert
+from ..models.schemas import LinkSample, Subscribe, TelemetryAlert
 from ..planning.placement import gbps_of
 from ..sim.sim import MockNetwork
 
@@ -47,25 +37,7 @@ class MockTelemetry:
         ]
 
 
-# ── flows and alerts (step 7, PROVISIONAL) ────────────────────────────────
-
-class FlowSource(Protocol):
-    def progress(self, instance_id: str, now: datetime) -> FlowProgress:
-        """PROVISIONAL. When the transfer over this SENSE instance started and how many bytes it has sent by now."""
-        ...
-
-
-@dataclass
-class MockFlows:
-    """Progress as the simulated network computes it (MockNetwork.flow_trace)."""
-
-    network: MockNetwork
-
-    def progress(self, instance_id: str, now: datetime) -> FlowProgress:
-        trace = self.network.flow_trace(instance_id, now)
-        return FlowProgress(flow_id=instance_id, started_at=trace.first_byte, bytes_sent=int(trace.sent),
-                            sampled_at=now, source="mock")
-
+# ── alert delivery (provisional) ─────────────────────────────────────────
 
 @dataclass
 class MockAlerts:
@@ -107,15 +79,13 @@ class MockAlerts:
                     span = {"start": a, "end": b} if sub.start is not None else {"start": now}
                     yield (a, b, gbps), {"link_id": target, **span, "measured_gbps": gbps}
         else:
-            trace = net.flow_trace(target, now)
-            if kind == "flow_finished":
-                if trace.finished_at is not None:
-                    yield (), {"flow_id": target, "start": trace.finished_at}
-                return
             since = now - timedelta(seconds=sub.min_duration_seconds)
-            if trace.finished_at is not None or trace.first_byte is None or trace.first_byte > since:
-                return                                # a whole window of the flow running is needed
-            gbps = gbps_of(trace.sent - trace.sent_by(since), sub.min_duration_seconds)
+            reservation = net.reservation_at(target, now)
+            if reservation is None or not reservation.start <= since < now < reservation.end:
+                return
+            # The reservation defines the observed window. Only the counter delta is evidence of traffic.
+            trace = net.flow_trace(target, now)
+            gbps = gbps_of(trace.sent_by(now) - trace.sent_by(since), sub.min_duration_seconds)
             if (kind == "flow_stalled" and gbps == 0) or (kind == "flow_below_rate" and gbps < sub.threshold_gbps):
                 extra = {"measured_gbps": gbps} if kind == "flow_below_rate" else {}
                 yield (), {"flow_id": target, "start": since, "end": now, **extra}

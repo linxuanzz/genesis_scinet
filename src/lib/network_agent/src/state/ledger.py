@@ -1,14 +1,9 @@
 """Capacity ledger: per directed link × per time slot, available = observed − own (slide 23).
 
-- observed: capacity available when our own bookings are not counted (see schemas.LinkSample for the
-  semantics). Initialized to the topology's configured capacity, then overwritten: past and current
-  slots with telemetry samples by ``apply()``, future slots with the network forecast by ``put()``
-  (runtime/forecast.py). Every number carries its source, sample time and expiry (slide 12: "every
-  number carries its source"). Besides observed and own, the ledger keeps the SciNet demand forecast
-  (forecast part B: SciNet transfers expected but not requested yet), apart from both; nothing deducts it
-  yet. A slot holds two values: ``gbps``, the pessimistic one (p95), which
-  planning, detection and the capacity checks here use; and ``p50_gbps``, the typical one, which only
-  the finish-time assessment reads to give a p50. A measurement has no spread: p50 = p95.
+- observed: capacity available when our own bookings are not counted (see schemas.LinkSample).
+  Initialized from topology, then refreshed with observations and known schedules. Each entry has
+  a source, time and expiry. The optional standalone forecasting prototype can also store a p50
+  capacity and keep expected SciNet demand separately from booked capacity.
 - own: the sum of our own bookings. A booking is in one of two states: pending (held at reserve time)
   or confirmed (after commit). A pending booking counts towards own as soon as it is written, so the
   very next query sees it (slide 19).
@@ -40,7 +35,7 @@ class OutOfHorizon(ValueError):
 
 class InsufficientCapacity(Exception):
     """A slot on some link lacks capacity. Carries which hop, how much is missing and what blocks it, for an
-    offer's limited_by and for runtime congestion localization."""
+    offer's limited_by and for runtime capacity shortfall detection."""
 
     def __init__(self, link_id: str, slot_start: datetime, need: float, available: float,
                  limited_by: Literal["own_commitment", "background_traffic"]):
@@ -55,7 +50,7 @@ class Observation:
     source: str            # "topology" | "forecast" | "telemetry" | "mock" | ...
     at: datetime           # sample time
     valid_until: datetime  # expiry; the topology's initial values expire at origin, so they are refreshed before the first query
-    up: bool = True        # link state in the pessimistic case; a down link has gbps 0 (tells an outage from congestion)
+    up: bool = True        # link state in the pessimistic case; a down link has gbps 0 (distinguishes an outage from a capacity shortfall)
     p50_gbps: float | None = None   # capacity without us, typical case; None: same as the pessimistic case
 
     def capacity(self, quantile: "Quantile") -> float:
@@ -185,7 +180,7 @@ class CapacityLedger:
             self._scinet_demand = dict(demand)
 
     def put(self, observations: dict[tuple[str, int], Observation]) -> None:
-        """Write observations slot by slot ((directed link, slot) → observation), as the forecast computes them."""
+        """Write observations indexed by (directed link, slot)."""
         with self._lock:
             for (link_id, i), obs in observations.items():
                 self._observed[link_id][i] = obs
@@ -238,8 +233,16 @@ class CapacityLedger:
         """Swap a booking's profile, same path and state, atomically; if the new one does not fit, the old
         one stays. Only what the new profile adds is checked (with the old one not counted): a slot where
         it asks for no more than the booking already holds is not checked again, since the capacity held
-        there may have shrunk since (an outage, congestion) and keeping it takes nothing from anyone.
+        there may have shrunk since (an outage or a capacity shortfall) and keeping it takes nothing from anyone.
         Slots already over at ``now`` keep what they held: that is what was used."""
+        self._replace(booking_id, profile, now, check_increases=True)
+
+    def restore(self, booking_id: str, profile: list[RateSegment], now: datetime) -> None:
+        """Restore what the backend still holds after rejecting a tentative local edit."""
+        self._replace(booking_id, profile, now, check_increases=False)
+
+    def _replace(self, booking_id: str, profile: list[RateSegment], now: datetime | None,
+                 *, check_increases: bool) -> None:
         slot_gbps = self._slot_gbps(profile)
         with self._lock:
             old = self._bookings.pop(booking_id)
@@ -247,7 +250,8 @@ class CapacityLedger:
                 over = {i for i in slot_gbps.keys() | old.slot_gbps.keys() if self.slot_start(i + 1) <= now}
                 slot_gbps = {i: g for i, g in slot_gbps.items() if i not in over}
                 slot_gbps |= {i: old.slot_gbps[i] for i in over if i in old.slot_gbps}
-            grows = {i for i, g in slot_gbps.items() if g > old.slot_gbps.get(i, 0.0) + EPS_GBPS}
+            grows = {i for i, g in slot_gbps.items()
+                     if check_increases and g > old.slot_gbps.get(i, 0.0) + EPS_GBPS}
             try:
                 self._check_and_write(booking_id, old.path, slot_gbps, check=grows)
             except Exception:

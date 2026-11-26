@@ -41,15 +41,14 @@ def test_released_capacity_retries_before_timeout_and_reroutes(blocked):
     now = t(10, 1)
     assert now < failed.retry_after
     out = runtime(ctx, TICK, now)
-    assert out["assessments"][0].committed.commitment == original
-    assert out["assessments"][0].remaining_bytes == failed.conditions.remaining_bytes
+    assert out["deviations"][0].committed.commitment == original
     assert reports(out) == [("cmt-1", "link_down", "repaired", "reroute")]
     assert ctx.reservations["rsv-1"].held[0].placement.path == ALT
     assert not ctx.failed_repairs and not ctx.reported_unresolved
     follow_reroutes(net, out, now)
     report = out["reports"]["link_down"][0]
-    assert net.flow_trace(report.commitment.circuit_id, t(23)).finished_at == report.predicted_finish_p95
-    assert report.predicted_finish_p95 <= report.latest_finish
+    assert report.commitment.rate_profile[-1].end == original.rate_profile[-1].end
+    assert report.predicted_finish_p95 is None
 
 
 def test_stale_alternate_path_is_refreshed_before_deduplication(blocked):
@@ -94,30 +93,16 @@ def test_timeout_retries_but_does_not_repeat_identical_report(blocked):
 
 
 def test_link_alert_that_changes_nothing_keeps_the_retry_history(blocked):
-    """A link_down alert about a link the forecast already had down makes no booked slot newly short:
-    the link is re-measured and re-forecast, nothing is re-checked, and the next tick still defers."""
+    """A new alert rechecks the affected reservations; identical repair inputs still defer a retry."""
     _, ctx = blocked
     failed = first_failure(ctx)
     alert = TelemetryAlert(alert_id="new-delivery", kind="link_down", link_id=L2,
                            start=t(9, 30), end=t(15), observed_at=t(10, 1), source="mock")
     out = runtime(ctx, alert, t(10, 1))
-    assert L2 in out["refreshed"] and out["short_slots"] == set() and out["checked"] == []
+    assert L2 in out["refreshed"] and out["checked"] == ["cmt-1"]
+    assert out["retry_deferred"] == ["cmt-1"]
     assert ctx.failed_repairs["cmt-1"] == failed
     assert runtime(ctx, TICK, t(10, 2))["retry_deferred"] == ["cmt-1"]
-
-
-def test_remaining_bytes_change_retries_before_timeout(blocked):
-    net, ctx = blocked
-    # Restore MAIN at 10:00, but leave too little capacity to finish before 15:00.
-    for link in (L2, L2_BACK):
-        net._outages[link].clear()
-    net.add_outage("L2", t(9, 30), t(10))
-    net.add_background(L2, t(10), t(15), 35)
-    net.add_background(L2, t(12), t(15), 60)
-    first = first_failure(ctx, "congestion")           # L2 leaves 5 of our 40 from 10:00
-    out = runtime(ctx, TICK, t(10, 1))
-    assert out["assessments"][0].remaining_bytes < first.conditions.remaining_bytes
-    assert out["retry_deferred"] == [] and "repair_results" in out
 
 
 def test_release_clears_history_even_without_a_deviation(blocked):
@@ -149,10 +134,9 @@ def test_recovery_clears_history_then_a_new_outage_is_not_suppressed(blocked):
         net._outages[link].clear()
     recovered = TelemetryAlert(alert_id="up", kind="link_up", link_id=L2,
                                start=t(10, 1), observed_at=t(10, 1), source="mock")
-    assert not runtime(ctx, recovered, t(10, 1))["deviations"]  # nothing newly short: nothing re-checked
-    assert not runtime(ctx, TICK, t(10, 1))["deviations"]       # the next full check clears the history
+    assert not runtime(ctx, recovered, t(10, 1))["deviations"]
     assert not ctx.failed_repairs and not ctx.reported_unresolved
-    net.add_outage("L2", t(9, 30), t(15))
+    net.add_outage("L2", t(10, 2), t(15))
     down = TelemetryAlert(alert_id="down-again", kind="link_down", link_id=L2,
-                          start=t(9, 30), observed_at=t(10, 2), source="mock")
+                          start=t(10, 2), observed_at=t(10, 2), source="mock")
     assert reports(runtime(ctx, down, t(10, 2))) == [("cmt-1", "link_down", "unresolved", None)]

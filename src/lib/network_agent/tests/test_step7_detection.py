@@ -1,242 +1,220 @@
-"""Step 7 detection: which commitments deviate, in which branch, and why (link_down / congestion /
-late_start / unlocated).
-
-    flow branch, slow      throughput below the reserved rate, located on the current slot
-    flow branch, overrun   remaining bytes exceed what the reservation can still carry, located since the start
-    link branch            a booked slot from now on where a hop is down or squeezed
-
-Unless a test says otherwise, the agent has committed cmt-1 = q1/T1/1 on si-1: 09:00–11:46:40 @ 40 Gbps
-along MAIN (L2 has 40 left before 12:00), and the WMS starts its 50 TB at 09:00. 40 Gbps for an hour
-moves 18 TB; the tolerance (CFG) is 5 %. A first progress reading has no recent rate, so it can only
-overrun, not be slow.
-"""
+"""Detection uses network reservations and observations; transfer progress belongs upstairs."""
 
 import pytest
 
 from ..src.adapters.telemetry import MockAlerts
-from ..src.models.schemas import RateSegment, Subscribe, TelemetryAlert, Tick
-from ..src.runtime.detection import bytes_carried, is_short
-from .helpers import L2, L3, L4, TICK, make_committed_ctx, make_net, runtime, t, visited
-
-TB = 10**12
-
-
-@pytest.fixture
-def net():
-    return make_net()
+from ..src.models.schemas import LinkSample, Subscribe
+from ..src.runtime.detection import is_short
+from .helpers import (L2, L2_BACK, L3, L4, TICK, book, flow_alert, link_alert, make_committed_ctx, make_ctx,
+                      make_net, modify, reports, runtime, t, tr)
 
 
-@pytest.fixture
-def ctx(net):
+def test_tick_ignores_late_start_and_never_checks_what_remains():
+    net = make_net()
     ctx = make_committed_ctx(net)
-    net.start_flow("si-1", t(9), 50 * TB)
-    return ctx
+    net.start_flow("si-1", t(11), 50 * 10**12)
+    out = runtime(ctx, TICK, t(11, 15))
+    assert out["checked"] == ["cmt-1"] and out["deviations"] == [] and not reports(out)
 
 
-def link_alert(kind, link_id, at, **over):
-    return TelemetryAlert(alert_id="a1", kind=kind, link_id=link_id, start=at, observed_at=at, source="mock", **over)
+def test_link_down_reaches_running_and_future_bookings_even_when_already_known():
+    net = make_net()
+    ctx = make_committed_ctx(net, "q1/T1/1", "q1/T2/2")
+    ctx.transfer_controller = None
+    net.start_flow("si-1", t(9), 50 * 10**12)
+    event = link_alert("link_down", "L2", t(10))
+    for now in (t(10), t(10, 2)):
+        out = runtime(ctx, event, now)
+        assert out["checked"] == ["cmt-1", "cmt-2"]
+        assert [d.cause for d in out["deviations"]] == ["link_down", "link_down"]
+    assert net.flow_trace("si-2", t(10, 2)).first_byte is None
 
 
-def flow_alert(kind, flow_id, at, **over):
-    return TelemetryAlert(alert_id="a2", kind=kind, flow_id=flow_id, start=at, observed_at=at, source="mock", **over)
+def test_directed_link_and_unrelated_routes():
+    ctx = make_committed_ctx(make_net())
+    assert runtime(ctx, link_alert("link_down", L4, t(10)), t(10))["checked"] == []
+    assert runtime(ctx, link_alert("link_down", L2_BACK, t(10)), t(10))["checked"] == []
 
 
-def only(out):
-    [d] = out["deviations"]
-    return d
+def test_link_down_at_a_previously_sampled_instant_takes_effect():
+    ctx = make_committed_ctx(make_net())
+    assert ctx.link_states[L2].up
+    assert [d.cause for d in runtime(ctx, link_alert("link_down", L2, t(9)), t(9))["deviations"]] == ["link_down"]
 
 
-# ── flow branch ───────────────────────────────────────────────────────────
-
-def test_on_track_ends(ctx):
-    out = runtime(ctx, TICK, t(10))
-    assert out["deviations"] == [] and out["checked"] == ["cmt-1"]
-    assert visited(ctx, TICK, t(10)) == ["deduplicate_event", "update_forecast", "detect_deviations", "remember_event"]
-
-
-def test_bytes_lost_to_a_past_outage_overrun(ctx, net):
-    """L2 was down 09:30–09:45: at 10:00 the rate is fine again, but 36.5 TB are left and the reservation
-    carries only 32 TB more. The past slot locates the lost bytes."""
-    net.add_outage("L2", t(9, 30), t(9, 45))
-    d = only(runtime(ctx, TICK, t(10)))
-    assert (d.slow, d.overrun, d.cause, d.links) == (False, True, "link_down", (L2,))
-    assert d.remaining_bytes == 36.5 * TB
-    assert [(x.start, x.up) for x in d.damage] == [(t(9, 30), False)]
+def test_running_and_future_reservations_can_both_reroute_with_their_existing_windows():
+    net = make_net(0)
+    ctx = make_ctx(net)
+    book(ctx, "q1", tr("T1", nbytes=9 * 10**12), 1)
+    modify(ctx, "q1/T1/1", t(9), t(11), 20)
+    book(ctx, "q2", tr("T2", nbytes=9 * 10**12, window=(t(12), t(15))), 1)
+    modify(ctx, "q2/T2/1", t(12), t(14), 20, reserve_id="rsv-2")
+    net.start_flow("si-1", t(9), 20 * 10**12)
+    result = runtime(ctx, link_alert("link_down", L2, t(10)), t(10))
+    assert reports(result) == [("cmt-1", "link_down", "repaired", "reroute"),
+                               ("cmt-2", "link_down", "repaired", "reroute")]
+    running, future = (c.commitment.rate_profile[0] for c in ctx.committed())
+    assert (running.start, running.end, future.start, future.end) == (t(10), t(11), t(12), t(14))
+    assert running.gbps == future.gbps == 20
 
 
-def test_congestion_overruns_and_is_located_past_and_ahead(ctx, net):
-    net.add_background(L2, t(9, 30), t(10, 30), 20)                  # L2 now leaves 20 of our 40
-    d = only(runtime(ctx, TICK, t(10)))
-    assert (d.overrun, d.cause, d.links, d.progress.bytes_sent) == (True, "congestion", (L2,), 13.5 * TB)
-    assert [(x.start, x.observed_gbps, x.own_gbps) for x in d.damage] == [
-        (t(9, 30), 20, 40), (t(9, 45), 20, 40), (t(10), 20, 40), (t(10, 15), 20, 40)]
+def test_link_alert_persists_without_bookings_or_current_measurement(monkeypatch):
+    net = make_net()
+    ctx = make_committed_ctx(net, "q1/T1/2")
+    ctx.transfer_controller = None
+    monkeypatch.setattr(ctx.telemetry, "link_samples", lambda *args: [])
+    down = link_alert("link_down", L2, t(10))
+    assert reports(runtime(ctx, down, t(10))) == [("cmt-1", "link_down", "unresolved", None)]
+    up = link_alert("link_up", L2, t(10, 10))
+    assert runtime(ctx, up, t(10, 10))["deviations"] == []
+    assert runtime(ctx, down, t(10, 11))["checked"] == []
+    assert ctx.link_states[L2].up
 
 
-def test_slow_on_the_second_reading_is_located_on_the_current_slot(ctx, net):
-    assert runtime(ctx, TICK, t(9, 50))["deviations"] == []
-    net.add_background(L2, t(9, 50), t(10, 30), 20)
-    d = only(runtime(ctx, TICK, t(10, 10)))
-    assert (d.slow, d.overrun, d.cause, d.links) == (True, False, "congestion", (L2,))
-    assert d.recent_gbps == pytest.approx(20)
+def test_older_down_measurement_cannot_undo_a_link_up_alert(monkeypatch):
+    net = make_net()
+    ctx = make_committed_ctx(net)
+    ctx.transfer_controller = None
+    runtime(ctx, link_alert("link_down", L2, t(10)), t(10))
+    runtime(ctx, link_alert("link_up", L2, t(10, 1)), t(10, 1))
+
+    def lagged_sample(links, start, end, now):
+        return [LinkSample(link_id=L2, start=start, end=end, up=False, available_gbps=0,
+                           sampled_at=t(10), valid_until=t(11), source="lagged")]
+
+    monkeypatch.setattr(ctx.telemetry, "link_samples", lagged_sample)
+    out = runtime(ctx, TICK, t(10, 15))
+    assert not out["deviations"] and ctx.link_states[L2].up
 
 
-def test_slow_with_a_healthy_path_is_unlocated(ctx, net):
-    net.add_slowdown("si-1", t(9), t(12), 0.6)                       # e.g. the source disk; every hop is fine
-    d = only(runtime(ctx, flow_alert("flow_below_rate", "si-1", t(10), measured_gbps=24), t(10)))
-    assert (d.slow, d.cause, d.links, d.damage) == (True, "unlocated", (), ())
+def test_capacity_shortfall_measurement_does_not_project_into_future_reservations():
+    net = make_net()
+    ctx = make_committed_ctx(net, "q1/T1/2")
+    net.add_background(L2, t(10), t(12, 30), 30, registered=False)
+    out = runtime(ctx, link_alert("link_capacity_below", L2, t(10), measured_gbps=10), t(10))
+    assert out["checked"] == ["cmt-1"] and out["deviations"] == []
+    out = runtime(ctx, TICK, t(12))
+    assert [(d.commitment_id, d.cause) for d in out["deviations"]] == [("cmt-1", "Capacity_Shortfall")]
 
 
-def test_a_flow_alert_runs_the_slow_check_only(ctx, net):
-    """The alert's own measurement is the throughput; damage ahead is the link branch's, not looked at."""
+def test_planned_recovery_does_not_put_later_booking_at_risk():
+    net = make_net()
+    ctx = make_committed_ctx(net, "q1/T1/2")
+    net.add_outage("L2", t(10), t(11))
+    out = runtime(ctx, link_alert("link_down", L2, t(10)), t(10))
+    assert out["checked"] == ["cmt-1"] and out["deviations"] == []
+
+
+def test_known_future_maintenance_is_detected_by_a_tick():
+    net = make_net()
+    ctx = make_committed_ctx(net)
     net.add_outage("L3", t(11), t(11, 15))
-    assert runtime(ctx, flow_alert("flow_below_rate", "si-1", t(10), measured_gbps=39), t(10))["deviations"] == []
-    stalled = only(runtime(ctx, flow_alert("flow_stalled", "si-1", t(10, 1)), t(10, 1)))
-    assert (stalled.slow, stalled.cause, stalled.damage) == (True, "unlocated", ())
+    [deviation] = runtime(ctx, TICK, t(10))["deviations"]
+    assert (deviation.cause, deviation.links, deviation.damage[0].start) == ("link_down", (L3,), t(11))
 
 
-def test_outage_outranks_congestion(ctx, net):
-    net.add_background(L3, t(9, 15), t(9, 30), 70)                   # L3 leaves 30 of our 40
+def test_expired_reservations_and_past_damage_are_ignored():
+    net = make_net()
+    ctx = make_committed_ctx(net)
     net.add_outage("L2", t(9, 30), t(9, 45))
-    d = only(runtime(ctx, TICK, t(10)))
-    assert (d.cause, d.links) == ("link_down", (L2, L3))
-
-
-def test_past_damage_alone_is_no_deviation(ctx, net):
-    """Congestion that cost less than the tolerance and is over: nothing to report."""
-    net.add_background(L2, t(9), t(9, 2), 40)                        # 2 min at 0
     assert runtime(ctx, TICK, t(10))["deviations"] == []
+    assert runtime(ctx, link_alert("link_down", L2, t(12)), t(12))["checked"] == []
 
 
-def test_late_start_overruns():
-    """20 minutes late: 38 TB are left at 10:00 and the reservation carries only 32 TB more."""
+def test_a_slow_flow_without_link_damage_is_reported_without_mutation():
+    ctx = make_committed_ctx(make_net())
+    before = ctx.commitments.copy()
+    out = runtime(ctx, flow_alert(24), t(10))
+    [report] = out["reports"]["unlocated"]
+    assert (report.outcome, report.measured_gbps, report.action) == ("unresolved", 24, None)
+    assert all(not plan.steps for plan in out["plans"]) and out["repair_proposals"] == []
+    assert ctx.commitments == before and ctx.sense.state("si-1").state == "committed"
+    assert runtime(ctx, TICK, t(10, 1))["deviations"] == []
+    assert ctx.reported_unresolved["cmt-1"] == report
+
+
+class SchedulerStatus:
+    def __init__(self, status):
+        self.status = status
+        self.requests = []
+
+    def transfer_status(self, workflow_id, transfer_id, now):
+        self.requests.append((workflow_id, transfer_id, now))
+        if isinstance(self.status, Exception):
+            raise self.status
+        return self.status
+
+
+def test_zero_traffic_without_a_status_source_requests_confirmation():
     net = make_net()
     ctx = make_committed_ctx(net)
-    net.start_flow("si-1", t(9, 20), 50 * TB)
-    net.add_outage("L2", t(9), t(9, 15))                             # before the transfer started: irrelevant
-    d = only(runtime(ctx, TICK, t(10)))
-    assert (d.cause, d.slow, d.overrun, d.links, d.damage) == ("late_start", False, True, (), ())
+    net.start_flow("si-1", t(9), 10**12)
+    [alert] = MockAlerts(net).poll([Subscribe(kind="flow_stalled", targets=["si-1"], min_duration_seconds=60)], t(10))
+
+    out = runtime(ctx, alert, t(10))
+    [report] = out["reports"]["unlocated"]
+    assert (report.outcome, report.measured_gbps, report.needs_transfer_status) == ("unresolved", 0, True)
+    assert ctx.sense.state("si-1").state == "committed"
 
 
-def test_small_lag_that_still_overruns():
-    """2 minutes stalled: under the tolerance at 10:00, but by 11:30 the 0.6 TB short is more than 5 % of
-    what is left, and the circuit would end before the bytes are through."""
+@pytest.mark.parametrize("status", ["finished", "not_started"])
+def test_zero_traffic_checks_with_scheduler_before_searching_for_link_damage(status):
     net = make_net()
     ctx = make_committed_ctx(net)
-    net.start_flow("si-1", t(9), 50 * TB)
-    net.add_background(L2, t(9), t(9, 2), 40)
-    assert runtime(ctx, TICK, t(10))["deviations"] == []
-    d = only(runtime(ctx, TICK, t(11, 30)))
-    assert (d.cause, d.overrun, d.links) == ("congestion", True, (L2,))   # the past slot locates it
+    ctx.transfer_status_source = SchedulerStatus(status)
+    instance = ctx.committed()[0].commitment
+    net.add_outage("L2", t(10), t(11), planned=False)
+
+    out = runtime(ctx, flow_alert(0), t(10))
+    assert ctx.transfer_status_source.requests == [(instance.workflow_id, instance.transfer_id, t(10))]
+    assert not out["deviations"] and not out["refreshed"] and not reports(out)
+    assert ctx.sense.state("si-1").state == "committed"
 
 
-def test_bytes_carried():
-    profile = [RateSegment(start=t(9), end=t(11), gbps=40)]
-    assert bytes_carried(profile, None, t(10), 50 * TB) == 0
-    assert bytes_carried(profile, t(9, 20), t(10), 50 * TB) == 12 * TB
-    assert bytes_carried(profile, t(9), t(12), 50 * TB) == 36 * TB          # nothing after the profile
-    assert bytes_carried(profile, t(9), t(12), 20 * TB) == 20 * TB          # at most the cap
+def test_status_timeout_asks_for_confirmation_and_allows_replaying_the_alert():
+    ctx = make_committed_ctx(make_net())
+    source = ctx.transfer_status_source = SchedulerStatus(TimeoutError("scheduler unavailable"))
+    alert = flow_alert(0)
+
+    waiting = runtime(ctx, alert, t(10))
+    assert waiting["reports"]["unlocated"][0].needs_transfer_status
+    assert not waiting["refreshed"]
+    assert not reports(runtime(ctx, alert, t(10)))
+
+    source.status = "running"
+    resolved = runtime(ctx, alert, t(10))
+    assert not resolved["duplicate_event"] and resolved["refreshed"]
+    [report] = resolved["reports"]["unlocated"]
+    assert report.measured_gbps == 0 and not report.needs_transfer_status
+    assert runtime(ctx, alert, t(10))["duplicate_event"]
 
 
-def test_tolerance_boundary():
-    assert not is_short(100, 95, 0.05)                               # exactly 5 %: not yet
-    assert is_short(100, 94, 0.05)
-    assert not is_short(0, 0, 0.05)
+def test_a_slow_flow_can_locate_network_damage_and_reach_other_bookings():
+    net = make_net()
+    ctx = make_committed_ctx(net, "q1/T1/1", "q1/T2/2")
+    ctx.transfer_controller = None
+    ctx.transfer_status_source = SchedulerStatus("running")
+    net.add_outage("L2", t(10), t(14), planned=False)
+    out = runtime(ctx, flow_alert(0), t(10))
+    assert out["checked"] == ["cmt-1", "cmt-2"]
+    assert all(d.cause == "link_down" for d in out["deviations"])
+    assert out["deviations"][0].measured_gbps == 0
 
 
-@pytest.mark.parametrize("factor, deviates", [(0.96, False), (0.94, True)])
-def test_tolerance_on_a_slowed_transfer(ctx, net, factor, deviates):
-    net.add_slowdown("si-1", t(9), t(12), factor)
-    assert runtime(ctx, TICK, t(9, 30))["deviations"] == []          # first reading: not enough lost yet
-    assert bool(runtime(ctx, TICK, t(10))["deviations"]) is deviates
+@pytest.mark.parametrize(("rate", "deviates"), [(38, False), (37.99, True), (40, False)])
+def test_flow_alert_selected_rate_and_tolerance(rate, deviates):
+    ctx = make_committed_ctx(make_net())
+    assert bool(runtime(ctx, flow_alert(rate), t(10))["deviations"]) is deviates
+    assert not runtime(ctx, flow_alert(0, flow_id="other"), t(10))["deviations"]
+    assert is_short(40, rate, ctx.cfg.progress_lag_tolerance) is deviates
 
 
-def test_tolerance_comes_from_the_config(ctx, net):
-    net.add_slowdown("si-1", t(9), t(12), 0.94)
-    ctx.cfg = ctx.cfg.model_copy(update={"progress_lag_tolerance": 0.1})
-    runtime(ctx, TICK, t(9, 30))
-    assert runtime(ctx, TICK, t(10))["deviations"] == []
-
-
-def test_recent_rate_from_two_readings(ctx, net):
-    assert runtime(ctx, TICK, t(9, 50))["deviations"] == []
-    net.add_slowdown("si-1", t(9, 50), t(12), 0.5)
-    d = only(runtime(ctx, TICK, t(10, 40)))
-    assert d.recent_gbps == pytest.approx(20) and d.slow
-    assert ctx.progress_seen["si-1"].sampled_at == t(10, 40)
-
-
-def test_a_transfer_that_started_between_readings_is_not_slow():
-    """Read at 09:05 before the start, again at 09:10: 5 minutes at full rate since 09:05, not 10."""
+def test_alert_from_mock_telemetry_and_malformed_event_fallback():
     net = make_net()
     ctx = make_committed_ctx(net)
-    net.start_flow("si-1", t(9, 5), 50 * TB)
-    assert runtime(ctx, TICK, t(9, 4))["deviations"] == []
-    out = runtime(ctx, TICK, t(9, 10))
-    assert [d for d in out["deviations"] if d.slow] == []
-
-
-# ── link branch ───────────────────────────────────────────────────────────
-
-def test_damage_ahead_of_a_running_transfer(ctx, net):
-    net.add_outage("L3", t(11), t(11, 15))                           # planned: the forecast knows it
-    d = only(runtime(ctx, TICK, t(10)))
-    assert (d.cause, d.links, d.slow, d.overrun) == ("link_down", (L3,), False, False)
-    assert [x.start for x in d.damage] == [t(11)]
-
-
-def test_commitment_not_started_yet():
-    net = make_net()
-    ctx = make_committed_ctx(net, "q1/T1/2")                         # 12:00–13:06:40 @ 100; nothing sent yet
-    net.add_background(L2, t(12, 30), t(13), 30)                     # registered: the forecast knows it
-    d = only(runtime(ctx, TICK, t(10)))
-    assert (d.cause, d.progress.started_at, d.overrun) == ("congestion", None, False)
-    assert [(x.start, x.observed_gbps, x.own_gbps) for x in d.damage] == [(t(12, 30), 70, 100), (t(12, 45), 70, 100)]
-
-
-# ── what each event checks ────────────────────────────────────────────────
-
-def test_finished_transfers_are_not_checked():
-    net = make_net()
-    ctx = make_committed_ctx(net, "q1/T1/1", "q1/T2/2")            # cmt-1 on si-1; cmt-2 = T2 12:00 @ 100 on si-2
-    net.start_flow("si-2", t(12), 10**12)                            # 1 TB: done at 12:01:20
-    net.start_flow("si-1", t(9, 20), 50 * TB)                        # late: still unfinished when its circuit ends
-    assert runtime(ctx, TICK, t(12, 5))["checked"] == ["cmt-1"]
-
-
-def test_a_slot_that_becomes_current_is_measured(ctx, net):
-    """At 09:58 the 10:00 slot holds a forecast. An unplanned outage starts at 09:59; at 10:00 that slot
-    is the current one, so it is measured, not read from the forecast."""
-    assert runtime(ctx, TICK, t(9, 58))["deviations"] == []
-    net.add_outage("L2", t(9, 59), t(10, 30), planned=False)
-    out = runtime(ctx, TICK, t(10))
-    assert L2 in out["refreshed"]
-    assert (only(out).cause, only(out).links) == ("link_down", (L2,))
-
-
-def test_alerts_select_the_commitments():
-    net = make_net()
-    ctx = make_committed_ctx(net, "q1/T1/1", "q1/T2/2")            # both along MAIN; cmt-2 at 12:00
-    net.start_flow("si-1", t(9), 50 * TB)
-    assert runtime(ctx, flow_alert("flow_stalled", "si-1", t(10)), t(10))["checked"] == ["cmt-1"]
-    assert runtime(ctx, flow_alert("flow_stalled", "si-9", t(10)), t(10))["checked"] == []
-    assert runtime(ctx, link_alert("link_down", L4, t(10)), t(10))["checked"] == []           # not on our paths
-    net.add_outage("L2", t(10), t(23), planned=False)
-    out = runtime(ctx, link_alert("link_down", "L2", t(10)), t(10, 1))                        # physical id
-    assert out["checked"] == ["cmt-1", "cmt-2"]                       # p95: down until 13:00, over both
-
-
-def test_alert_from_the_mock_telemetry(ctx, net):
-    """End to end: telemetry pushes link_down for L2 and graph B takes it from there."""
-    alerts = MockAlerts(net)
-    subs = [Subscribe(kind="link_down", targets=[L2])]
+    ctx.transfer_controller = None
     net.add_outage("L2", t(10), t(10, 30), planned=False)
-    [a] = alerts.poll(subs, t(10, 5))
-    d = only(runtime(ctx, a.model_dump(), t(10, 5)))                  # as JSON-like dict, as telemetry sends it
-    assert (d.cause, d.links) == ("link_down", (L2,))
-
-
-def test_malformed_event_is_checked_as_a_tick(ctx, net):
-    net.add_outage("L2", t(9, 30), t(9, 45))
-    out = runtime(ctx, {"kind": "link_down", "flow_id": "si-1"}, t(10))
-    assert out["parsed"] == Tick() and "invalid_event" in out
-    assert out["checked"] == ["cmt-1"] and only(out).cause == "link_down"
+    [alert] = MockAlerts(net).poll([Subscribe(kind="link_down", targets=[L2])], t(10, 5))
+    assert reports(runtime(ctx, alert.model_dump(), t(10, 5))) == [("cmt-1", "link_down", "unresolved", None)]
+    out = runtime(ctx, {"kind": "link_down", "flow_id": "si-1"}, t(10, 6))
+    assert out["checked"] == ["cmt-1"] and out["invalid_event"]

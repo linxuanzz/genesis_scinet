@@ -15,7 +15,7 @@ from ..src.graphs.protocol.query import build_query_graph
 from ..src.models.schemas import TelemetryAlert, Tick
 from ..src.runtime.forecast import FORECAST, forecast_links, forecast_scinet_demand, refresh, update_forecast
 from ..src.state.ledger import Observation
-from .helpers import L2, L3, MAIN, make_committed_ctx, make_ctx, make_net, query_t1_t2, runtime, t, tr
+from .helpers import L2, L3, MAIN, make_ctx, make_net, query_t1_t2, t, tr
 
 TB = 10**12
 DECAY = 1800
@@ -74,15 +74,16 @@ def test_values_are_clamped():
     assert observed(ctx, L2, t(11)).gbps == 0                        # 100 − 60 − ~60, not negative
 
 
-def test_planning_books_against_the_pessimistic_value():
-    """A p95 baseline of 30 Gbps on L2 leaves 70: graph A offers 70 at 12:00 instead of 100."""
+def test_planning_ignores_the_standalone_forecast():
+    """A forecast computed explicitly must not affect graph A capacity."""
     net = make_net()
     ctx = make_ctx(net)
     ctx.forecast_inputs = MockForecastInputs(net, baseline_gbps={L2: (0, 30)})
+    forecast_links(ctx, [L2], t(9))
     out = build_query_graph().invoke({"raw": query_t1_t2().model_dump(), "now": t(9)}, context=ctx)
     t1 = next(r for r in out["response"].results if r.transfer_id == "T1")
     noon = [o.rate_profile[0].gbps for o in t1.offers if o.rate_profile[0].start == t(12)]
-    assert max(noon) == 70                                           # not 100
+    assert max(noon) == 100
 
 
 # ── outages ───────────────────────────────────────────────────────────────
@@ -126,34 +127,7 @@ def test_a_link_found_down_without_an_alert_counts_as_unplanned():
     assert ctx.unplanned_outages[L3] == t(10) and not observed(ctx, L3, t(10, 15)).up
 
 
-# ── what the forecast tells detection ─────────────────────────────────────
-
-def test_a_change_now_is_handled_ahead_for_a_transfer_not_started_yet():
-    """cmt-1 = T1 at 12:00 @ 100 on MAIN, not started. At 10:00 unregistered traffic takes 70 of L2: the
-    forecast for 12:00 (two hours ahead) still keeps a little of it, so 12:00 is short at 10:00, and the
-    link branch handles cmt-1 now rather than when its transfer starts."""
-    net = make_net()
-    ctx = make_committed_ctx(net, "q1/T1/2")
-    net.add_background(L2, t(10), t(15), 70, registered=False)
-    alert = TelemetryAlert(alert_id="c1", kind="link_capacity_below", link_id=L2, start=t(10), measured_gbps=0,
-                           observed_at=t(10), source="mock")
-    out = runtime(ctx, alert, t(10))
-    assert (L2, slot(ctx, t(12))) in out["short_slots"]
-    [d] = out["deviations"]
-    assert (d.commitment_id, d.cause, d.damage[0].start) == ("cmt-1", "congestion", t(12))
-
-
-def test_a_fast_decay_forgets_the_change_by_then():
-    """The same with a decay of one minute: at 12:00 the forecast is back at the baseline, nothing is short."""
-    net = make_net()
-    ctx = make_committed_ctx(net, "q1/T1/2")
-    ctx.cfg = ctx.cfg.model_copy(update={"forecast_decay_seconds": 60})
-    net.add_background(L2, t(10), t(15), 70, registered=False)
-    alert = TelemetryAlert(alert_id="c1", kind="link_capacity_below", link_id=L2, start=t(10), measured_gbps=0,
-                           observed_at=t(10), source="mock")
-    out = runtime(ctx, alert, t(10))
-    assert out["short_slots"] == set() and out["deviations"] == []
-
+# ── explicit refreshes ──────────────────────────────────────────────────
 
 def test_a_tick_recomputes_only_expired_forecasts():
     ctx = make_ctx(make_net())
