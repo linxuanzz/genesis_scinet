@@ -12,7 +12,7 @@ LEDGER_SPAN = (t(9), t(15))                       # time range of the printed le
 OFFER_STRATEGY_LABELS = {
     "earliest_start": "Earliest start on this path",
     "max_rate": "Highest rate on this path",
-    "min_rate": "Lowest rate meeting deadline on this path",
+    "min_rate": "Lowest rate that meets the deadline on this path",
 }
 
 
