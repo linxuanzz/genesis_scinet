@@ -36,16 +36,24 @@ def t(hh, mm=0, day=20):
 # The physical network of slide 3: aps-beamline-8id ─APS-LCRC─ anl-n01 ─L0─ anl-n02 ─L1─ esnet-atl ─L2─ esnet-chi ─L3─ ornl-n01
 # Link names are from slide 3; the slide gives no capacities, so all are assumed to be 100 Gbps.
 # esnet-nash and L4 / L5 (40 Gbps each) are a made-up second transit path for multi-path tests; not in the slide.
+# Interface names are made up (Linux predictable-name style, numbered per node); real ones come from node telemetry.
 TOPO = {
     "nodes": ["aps-beamline-8id", "anl-n01", "anl-n02", "esnet-atl", "esnet-chi", "esnet-nash", "ornl-n01"],
     "links": [
-        {"id": "APS-LCRC", "a": "aps-beamline-8id", "b": "anl-n01", "capacity_gbps": 100},
-        {"id": "L0", "a": "anl-n01", "b": "anl-n02", "capacity_gbps": 100},
-        {"id": "L1", "a": "anl-n02", "b": "esnet-atl", "capacity_gbps": 100},
-        {"id": "L2", "a": "esnet-atl", "b": "esnet-chi", "capacity_gbps": 100},
-        {"id": "L3", "a": "esnet-chi", "b": "ornl-n01", "capacity_gbps": 100},
-        {"id": "L4", "a": "esnet-atl", "b": "esnet-nash", "capacity_gbps": 40},
-        {"id": "L5", "a": "esnet-nash", "b": "esnet-chi", "capacity_gbps": 40},
+        {"id": "APS-LCRC", "a": "aps-beamline-8id", "a_interface": "enp1s0", "b": "anl-n01", "b_interface": "enp1s0",
+         "capacity_gbps": 100},
+        {"id": "L0", "a": "anl-n01", "a_interface": "enp2s0", "b": "anl-n02", "b_interface": "enp1s0",
+         "capacity_gbps": 100},
+        {"id": "L1", "a": "anl-n02", "a_interface": "enp2s0", "b": "esnet-atl", "b_interface": "enp1s0",
+         "capacity_gbps": 100},
+        {"id": "L2", "a": "esnet-atl", "a_interface": "enp2s0", "b": "esnet-chi", "b_interface": "enp1s0",
+         "capacity_gbps": 100},
+        {"id": "L3", "a": "esnet-chi", "a_interface": "enp2s0", "b": "ornl-n01", "b_interface": "enp1s0",
+         "capacity_gbps": 100},
+        {"id": "L4", "a": "esnet-atl", "a_interface": "enp3s0", "b": "esnet-nash", "b_interface": "enp1s0",
+         "capacity_gbps": 40},
+        {"id": "L5", "a": "esnet-nash", "a_interface": "enp2s0", "b": "esnet-chi", "b_interface": "enp3s0",
+         "capacity_gbps": 40},
     ],
 }
 

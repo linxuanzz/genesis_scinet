@@ -6,6 +6,8 @@ physical link is split into two **directed links**, and the ledger also books pe
 saturating A→B does not affect B→A.
 
 Directed link ids look like ``L2:esnet-chi>esnet-atl``; a path is a tuple of directed link ids.
+Each end of a link may name its interface (e.g. ``enp191s0``), because node telemetry reports
+capacity per (node, interface) and a node with several links cannot be matched by name alone.
 """
 
 from dataclasses import dataclass
@@ -19,6 +21,8 @@ class LinkSpec(BaseModel):
     id: str
     a: str
     b: str
+    a_interface: str | None = None   # interface on node a, as node telemetry names it (Prometheus `device`); None if unknown
+    b_interface: str | None = None
     capacity_gbps: PositiveFloat   # configured capacity in each direction (full duplex, assumed symmetric); from the slide-14 WfPlatform static snapshot, used to initialize the ledger
 
 
@@ -39,6 +43,10 @@ class TopologySpec(BaseModel):
                 raise ValueError(f"link {link.id} is a self-loop")
             if not {link.a, link.b} <= set(self.nodes):
                 raise ValueError(f"link {link.id} references an unknown node")
+        ends = [(node, interface) for link in self.links
+                for node, interface in ((link.a, link.a_interface), (link.b, link.b_interface)) if interface is not None]
+        if len(set(ends)) != len(ends):
+            raise ValueError("an interface is used by more than one link")
         return self
 
 
@@ -49,6 +57,8 @@ class DirectedLink:
     src: str
     dst: str
     capacity_gbps: float
+    src_interface: str | None = None
+    dst_interface: str | None = None
 
 
 Path = tuple[str, ...]  # sequence of directed link ids
@@ -60,8 +70,9 @@ class Topology:
         self.links: dict[str, DirectedLink] = {}
         self._out: dict[str, list[DirectedLink]] = {n: [] for n in spec.nodes}
         for s in spec.links:
-            for src, dst in ((s.a, s.b), (s.b, s.a)):
-                d = DirectedLink(f"{s.id}:{src}>{dst}", s.id, src, dst, s.capacity_gbps)
+            for (src, src_interface), (dst, dst_interface) in (((s.a, s.a_interface), (s.b, s.b_interface)),
+                                                               ((s.b, s.b_interface), (s.a, s.a_interface))):
+                d = DirectedLink(f"{s.id}:{src}>{dst}", s.id, src, dst, s.capacity_gbps, src_interface, dst_interface)
                 self.links[d.id] = d
                 self._out[src].append(d)
 

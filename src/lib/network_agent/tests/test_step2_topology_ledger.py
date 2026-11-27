@@ -36,6 +36,18 @@ def test_links_are_directed(topo):
     assert back[0] == "L3:ornl-n01>esnet-chi"
 
 
+def test_directed_link_interfaces(topo):
+    link = topo.links[L1]
+    assert (link.src, link.src_interface, link.dst, link.dst_interface) == ("anl-n02", "enp2s0", "esnet-atl", "enp1s0")
+    back = topo.links["L1:esnet-atl>anl-n02"]
+    assert (back.src_interface, back.dst_interface) == ("enp1s0", "enp2s0")
+
+
+def test_interfaces_optional():
+    spec = {"nodes": ["x", "y"], "links": [{"id": "L", "a": "x", "b": "y", "capacity_gbps": 1}]}
+    assert Topology.from_dict(spec).links["L:x>y"].src_interface is None
+
+
 def test_unknown_node(topo):
     with pytest.raises(KeyError):
         topo.paths(SRC, "nowhere", k=1)
@@ -45,6 +57,8 @@ def test_unknown_node(topo):
     {**TOPO, "links": TOPO["links"] + [{"id": "L9", "a": SRC, "b": "mars", "capacity_gbps": 1}]},
     {**TOPO, "links": TOPO["links"] + [TOPO["links"][0]]},                     # duplicate link id
     {**TOPO, "links": [{"id": "L9", "a": "esnet-chi", "b": "esnet-chi", "capacity_gbps": 1}]},
+    {**TOPO, "links": TOPO["links"] + [{"id": "L9", "a": "anl-n02", "a_interface": "enp1s0", "b": "esnet-chi",
+                                        "capacity_gbps": 1}]},       # anl-n02:enp1s0 already belongs to L0
 ])
 def test_bad_topology(bad):
     with pytest.raises(ValidationError):
