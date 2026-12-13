@@ -17,7 +17,7 @@
 
 ## 关键要素
 
-- **被测对象**:`src/lib/network_agent`(graph A 预约、graph B 巡检、预报模块 A/B)。
+- **被测对象**:`src/lib/network_agent`。S9 使用重构后的 graph A 预约和 graph B 巡检，按当前链路观测与已知日程刷新容量。协同仿真仍独立调用 SciNet 需求预报，两个图均不再用原来的背景流量统计预报。
 - **负载**:`external/SciNetGenesis/workflows/example_workflows/1000genome-chameleon-2ch-100k-001.json`(WfFormat 1.6;52 task、64 文件、2.58 GB,原为单机 pegasus-5 运行,makespan 776 s)。两份实例 WF-A、WF-B,WF-B 晚 10 分钟开始。
 - **转换(全部由 config 决定)**:
   - 站点分配:原始数据在 `aps-beamline-8id`;`individuals`、`sifting` 在 `ornl-n01`;`individuals_merge`、`mutation_overlap`、`frequency` 在 `anl-n02`。输入数据从 APS 经 ESnet 进 ORNL,中间结果 ORNL → ANL。
@@ -49,14 +49,18 @@
 - [x] **S7 分支:EDF 请求顺序**(用户 2026-11-22 要求继续推进到可做 demo):`exp_wftrace_1000genome_x2_edf`,与基线只差 `request_order: edf`。假设 H4:基线的超时来自请求顺序,EDF 下超时减少,巡检仍无偏离。跑两次确认。结果(`…_edf_bba2099`、`…_edf_1c09127`,两次 metrics 相同):超时 3 → 1(剩 WF-B 的 chr22 注释文件),巡检偏离 0,H4 成立;需求预报首次误差均值 154 s → 23 s。
 - [x] **S8 demo 视图**:每次运行生成 `timeline.html`(站点、各 workflow 的传输与任务时间线、两段中转链路的占用、graph B 与需求预报);实验代码按 §6 提炼进 `src/lib/wftrace/experiment.py`,两个 tag 共用。基线用新代码重跑一次生成视图。最终用于演示的两个 run:基线 `runs/20261122_134604_exp_wftrace_1000genome_x2_355626c/timeline.html`,EDF `runs/20261122_134608_exp_wftrace_1000genome_x2_edf_c1064a8/timeline.html`(metrics 与此前同 config 的 run 逐字相同)。
 
+- [x] **S9 版本回归（2026-12-13）**。假设 H5：在背景流量已登记、无注入事件的条件下，runtime 重构后同一配置的预约、传输、任务完成和需求预报结果保持不变。四次运行的完整配置、metrics、传输与任务 CSV、报告、描述和 HTML 时间线均与 S8 对应文件逐字节相同。环境快照仅时间戳与 Git 版本不同。
+  - [x] 基线 [首跑](../runs/20261213_124933_exp_wftrace_1000genome_x2_f927f32/metrics.json) 与 [复跑](../runs/20261213_124956_exp_wftrace_1000genome_x2_6cfaa96/metrics.json) 均与 S8 一致，12 笔预约中 3 笔超过原截止时间。
+  - [x] EDF [首跑](../runs/20261213_125009_exp_wftrace_1000genome_x2_edf_62bc01d/metrics.json) 与 [复跑](../runs/20261213_125021_exp_wftrace_1000genome_x2_edf_3d79cdf/metrics.json) 均与 S8 一致，12 笔预约中 1 笔超过原截止时间。
+
 ## 待办与决策
 
 - **TBD(待我决定)**:无(S0 已全部定下)。
-- **TODO(待验证/执行)**:S1–S6。
+- **TODO(待验证/执行)**：本轮回归已完成。
 
 ## 当前状态
 
-Exp3 S0–S8 完成,可作 demo:系统端到端承接两份放大的 1000genome(104 个任务全部完成,巡检零误报);基线 3 次超时,EDF 降到 1 次(H4 成立);需求预报在 09:00 就预见了 WF-B 的全部输入并预警放不下。停下等待用户决定下一步。
+Exp3 S0–S9 已完成，H5 在本场景下成立。[基线演示](../runs/20261213_124956_exp_wftrace_1000genome_x2_6cfaa96/timeline.html) 与 [EDF 演示](../runs/20261213_125021_exp_wftrace_1000genome_x2_edf_3d79cdf/timeline.html) 均完成 104 个任务，分别有 3 笔和 1 笔传输放宽了原截止时间，全部预约传输均按各自获批的时段结束。新版 graph B 的 15 次 Tick 均未发现预约链路容量偏离，本次未接入 flow 告警，未验证逐流异常检测。等待用户决定下一步。
 
 ## 实验历史
 
